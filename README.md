@@ -198,8 +198,10 @@ Malformed/truncated streams produce explicit errors.
 Each session runs an authenticated loopback server on a random port.
 Claude receives a temporary token; the upstream key stays in the adapter.
 The adapter ends with the foreground CLI, verifies upstream TLS, refuses redirects,
-and bounds bodies, connections, buffers and timeouts. It does not retry billable
-requests itself. Background/cloud/desktop launches are unsupported in both modes.
+and bounds bodies, connections, buffers and timeouts. It retries only a request
+whose upstream response contained no content at all (an empty completion);
+any response that produced content is never retried.
+Background/cloud/desktop launches are unsupported in both modes.
 No daemon is installed. See the code and fixture tests for the exact bounds.
 
 The adapter bounds images in both modes: any base64 image block above 120,000

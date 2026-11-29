@@ -156,11 +156,13 @@ class Fixture(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         self.server.requests.append((self.path, dict(self.headers), json.loads(raw) if raw else None))
         mode = self.server.mode
+        if mode == "empty_then_stream":
+            mode = "empty" if len(self.server.requests) == 1 else "stream"
         if mode == "timeout":
             time.sleep(0.2)
         status = 429 if mode in ("rate_limit", "error_drip") else 302 if mode == "redirect" else 200
         self.send_response(status)
-        self.send_header("Content-Type", "text/event-stream" if mode in ("stream", "truncated", "stream_error") else "application/json")
+        self.send_header("Content-Type", "text/event-stream" if mode in ("stream", "truncated", "stream_error", "empty", "empty_then_stream") else "application/json")
         if mode == "rate_limit":
             self.send_header("Retry-After", "3")
         if mode == "redirect":
@@ -175,8 +177,13 @@ class Fixture(BaseHTTPRequestHandler):
             except OSError:
                 pass
             return
-        if mode in ("stream", "truncated", "stream_error"):
+        if mode == "empty":
+            values = [MESSAGE_START, *END]
+        elif mode in ("stream", "truncated", "stream_error"):
             values = BROKEN if mode == "stream" else BROKEN[:-1] if mode == "truncated" else [MESSAGE_START, event("error", error={"type": "overloaded_error", "message": "upstream-secret local-token"})]
+        else:
+            values = None
+        if values is not None:
             body = b"".join(b"event: " + e["type"].encode() + b"\ndata: " + encode(e) + b"\n\n" for e in values)
         elif mode == "rate_limit":
             body = encode({"type": "error", "error": {"type": "rate_limit_error", "message": "upstream-secret local-token"}})
@@ -184,6 +191,8 @@ class Fixture(BaseHTTPRequestHandler):
             body = encode({"data": [{"id": "test"}]})
         elif self.path.startswith("/v1/messages/count_tokens"):
             body = encode({"input_tokens": 10})
+        elif mode == "empty_json":
+            body = encode({"type": "message", "content": []})
         else:
             body = encode({"type": "message", "content": [{"type": "text", "text": "OK"}, {"type": "thinking", "thinking": "fixture", "signature": "opaque"}]})
         try:
@@ -428,6 +437,25 @@ class HTTPTests(unittest.TestCase):
                 began = time.monotonic()
                 self.assertEqual(request(adapter, payload={"model": "test", "max_tokens": 8192})[0], 504)
                 self.assertLess(time.monotonic() - began, 0.4)
+
+    def test_empty_completion_is_retried_once_then_surfaced(self):
+        payload = {"model": "test", "max_tokens": 8192, "stream": True, "messages": []}
+        with servers(mode="empty_then_stream") as (adapter, fixture):
+            status, _, raw = request(adapter, payload)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(fixture.requests), 2)
+            events = [json.loads(line[6:]) for line in raw.decode().splitlines() if line.startswith("data: ")]
+            self.assertIn({"type": "text", "text": "OK"}, assembled(events))
+        with servers(mode="empty") as (adapter, fixture):
+            status, _, raw = request(adapter, payload)
+            self.assertEqual(status, 502)
+            self.assertIn(b"empty completion", raw)
+            self.assertEqual(len(fixture.requests), 2)
+
+    def test_empty_json_message_fails_without_retry(self):
+        with servers(mode="empty_json") as (adapter, fixture):
+            self.assertEqual(request(adapter, payload={"model": "test", "max_tokens": 8192, "stream": False})[0], 502)
+            self.assertEqual(len(fixture.requests), 1)
 
     def test_connection_limit_and_recovery(self):
         with servers(max_connections=1) as (adapter, fixture):

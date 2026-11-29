@@ -2,6 +2,17 @@
 
 ## Unreleased — 2026-11-26
 
+### Empty-completion recovery
+
+- ModelScope occasionally returns HTTP 200 with no content blocks; Claude Code
+  then ended the turn silently (the "no visible output" deaths). The adapter now
+  holds each repaired stream until the first content block: an empty stream is
+  retried once within the request deadline and otherwise surfaces as an explicit
+  502 "empty completion" error instead of a silent end. Upstream error events and
+  normal streams are forwarded unchanged, and nothing is retried once content has
+  reached the client. Non-streaming responses with empty content fail the same way.
+- 48 fixture tests pass, including two new empty-completion regressions.
+
 ### Output cap raised to 16,384 in both modes
 
 - The plain profile's 8,192-token output cap truncated large single Write calls
