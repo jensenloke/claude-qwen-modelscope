@@ -2,6 +2,38 @@
 
 ## Unreleased — 2026-11-26
 
+### Empty-completion recovery
+
+- ModelScope occasionally returns HTTP 200 with no content blocks; Claude Code
+  then ended the turn silently (the "no visible output" deaths). The adapter now
+  holds each repaired stream until the first content block: an empty stream is
+  retried once within the request deadline and otherwise surfaces as an explicit
+  502 "empty completion" error instead of a silent end. Upstream error events and
+  normal streams are forwarded unchanged, and nothing is retried once content has
+  reached the client. Non-streaming responses with empty content fail the same way.
+- 48 fixture tests pass, including two new empty-completion regressions.
+
+### Output cap raised to 16,384 in both modes
+
+- The plain profile's 8,192-token output cap truncated large single Write calls
+  mid-tool-input (`stop_reason=max_tokens`), dropping required parameters such as
+  `file_path` and surfacing as InputValidationError loops. Both profiles now cap
+  output at 16,384 tokens; the context reserve is 16,384 in both modes
+  (983,616 client input at `--context 1000000`).
+- Existing installs: rerun setup with the same key/context options, or edit
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS` and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` in each
+  profile's settings.json, then restart sessions.
+
+### Compaction recovery
+
+- Preserve explicit no-tool requests when translating historical inline tool
+  definitions, so compaction cannot accidentally restore executable tools.
+- Separate user instructions from sibling tool results before forwarding to
+  ModelScope. A live synthetic request reproduced an ignored trailing instruction
+  and confirmed that separation restores it. Conversation files are not rewritten.
+- Added regression coverage for empty tool catalogs, block order, image and
+  tool-result preservation, and unchanged ordinary messages.
+
 ### Qwen 4 Max support
 
 - `claude-qwen` now defaults to `Qwen-Ambassador/Qwen4-Max` on ModelScope.
