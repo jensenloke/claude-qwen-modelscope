@@ -1,6 +1,62 @@
 # Release notes
 
-## Unreleased — 2026-11-26
+## 2026-12-23 — Stream resilience and thinking-flag compatibility
+
+Verified against Claude Code 2.1.356 (current latest) and ModelScope
+`Qwen-Ambassador/Qwen4-Max`.
+
+### Thinking-flag compatibility
+
+- Claude Code 2.1.347 changed `--thinking` to require a mode word
+  (`enabled|adaptive|disabled`) and 2.1.356 removed the flag entirely. The
+  launcher now consumes `--thinking [enabled|adaptive|disabled]` and
+  `--thinking=<mode>` itself: bare/`enabled`/`adaptive` select the thinking
+  profile, `disabled` selects the plain profile, and the mode word never leaks
+  to Claude Code as a positional prompt. `adaptive` maps to the fixed-budget
+  thinking profile; the adapter remains authoritative for the wire parameter.
+
+### Empty and thinking-only completion recovery
+
+- The empty-completion retry now covers non-streaming responses too, and treats
+  a thinking-only response (no text, no tool call) as empty.
+- Requests with no executable tools — compaction and utility calls — hold the
+  stream until usable content exists and retry once with thinking disabled.
+  This targets the fatal "automatic compaction failed: summarization produced
+  empty response" mode seen in thinking sessions.
+
+### Dropped-stream recovery (opt-in)
+
+- `CLAUDE_QWEN_BUFFER_STREAM=1` holds the entire repaired stream until
+  `message_stop` and retries a dropped, timed-out or malformed stream once
+  within the request deadline before anything reaches the client. Trade-off:
+  no live token streaming in that session. Default behavior is unchanged.
+
+### Truncated tool calls
+
+- A `stop_reason=max_tokens` response whose trailing `tool_use` input JSON is
+  incomplete now surfaces an explicit, actionable error ("retry with smaller
+  tool inputs") instead of a broken tool block that the client reports as a
+  misleading missing-parameter validation error.
+
+### Client timeout alignment
+
+- Setup writes `API_TIMEOUT_MS=900000` into both profiles so Claude Code
+  outlives the adapter's 900-second request deadline during long thinking
+  ramps (fixes "Request timed out … set API_TIMEOUT_MS" while the adapter
+  holds or retries the first content block). Rerun setup to apply.
+
+### Verification
+
+- 57 fixture tests pass (9 new: thinking-only retries in both transports,
+  no-tools hold, buffer-mode replay/retry/exhaustion, truncated-tool detection,
+  thinking-mode argument forms, timeout alignment).
+- Live on macOS, Claude Code 2.1.356: `doctor --live` in both modes, a native
+  Read → Edit → Read exercise via `--thinking enabled`, a buffer-mode session,
+  and a compaction-shaped `tools=[]` request returning a text summary. See
+  [VALIDATION.md](VALIDATION.md). Mid-stream retry itself is fixture-verified;
+  a live drop cannot be forced on demand.
+
+## 2026-11-30 — Qwen 4 Max support, empty-completion recovery, compaction repair
 
 ### Empty-completion recovery
 
@@ -57,6 +113,6 @@
   requests remain unqualified. See [validation details](VALIDATION.md).
 
 Upgrade steps are in the [setup guide](README.md#upgrade-an-existing-qwen-38-installation).
-Implementation: [PR #3](https://github.com/jensenloke/claude-qwen-modelscope/pull/3).
-This entry records the pending update; no version tag or GitHub Release has been
-published yet.
+Implementation: [PR #3](https://github.com/jensenloke/claude-qwen-modelscope/pull/3)
+and [PR #4](https://github.com/jensenloke/claude-qwen-modelscope/pull/4), merged 30 November 2026.
+No version tag or GitHub Release has been published yet.

@@ -40,6 +40,15 @@ MESSAGE_START = event("message_start", message={"id": "msg_test", "type": "messa
 END = [event("message_delta", delta={"stop_reason": "end_turn"}, usage={"output_tokens": 3}), event("message_stop")]
 BROKEN = [MESSAGE_START, start(0, text=""), delta(0, "thinking_delta", thinking="private fixture reasoning"),
           delta(0, "text_delta", text="OK"), event("content_block_stop", index=0), *END]
+THINKING_ONLY = [MESSAGE_START, start(0, "thinking", thinking="", signature=""),
+                 delta(0, "thinking_delta", thinking="fixture reasoning"), event("content_block_stop", index=0), *END]
+TRUNCATED_TOOL = [MESSAGE_START, start(0, "tool_use", id="t", name="Write", input={}),
+                  delta(0, "input_json_delta", partial_json='{"file_path":"a.txt","content":"long'),
+                  event("content_block_stop", index=0),
+                  event("message_delta", delta={"stop_reason": "max_tokens"}, usage={"output_tokens": 16384}),
+                  event("message_stop")]
+STREAM_MODES = ("stream", "truncated", "stream_error", "empty", "empty_then_stream",
+                "thinking_only", "thinking_only_then_stream", "truncated_then_stream", "truncated_tool")
 
 
 def repair(events):
@@ -144,6 +153,25 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual([b["type"] for b in result["content"]], ["thinking", "text", "tool_use", "thinking", "text"])
         self.assertIs(result["content"][2], tool)
 
+    def test_truncated_tool_detection_only_fires_on_incomplete_trailing_tool(self):
+        max_end = [event("message_delta", delta={"stop_reason": "max_tokens"}, usage={"output_tokens": 16384}),
+                   event("message_stop")]
+        # Incomplete trailing tool JSON -> explicit error, no message_stop.
+        result = repair(TRUNCATED_TOOL[:-2] + max_end)
+        self.assertEqual(result[-1]["type"], "error")
+        self.assertIn("truncated a tool call", result[-1]["error"]["message"])
+        # Complete trailing tool JSON at max_tokens -> unchanged events.
+        complete = [MESSAGE_START, start(0, "tool_use", id="t", name="Read", input={}),
+                    delta(0, "input_json_delta", partial_json='{"file_path":"a.txt"}'),
+                    event("content_block_stop", index=0), *max_end]
+        self.assertEqual(repair(complete), complete)
+        # Trailing text at max_tokens is ordinary truncation, not a tool error.
+        text_last = [MESSAGE_START, start(0, "tool_use", id="t", name="Read", input={}),
+                     delta(0, "input_json_delta", partial_json='{"file_path":"a.txt"}'),
+                     event("content_block_stop", index=0), start(1, text=""),
+                     delta(1, "text_delta", text="partial answer"), event("content_block_stop", index=1), *max_end]
+        self.assertEqual(repair(text_last), text_last)
+
 
 class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -156,13 +184,15 @@ class Fixture(BaseHTTPRequestHandler):
         raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         self.server.requests.append((self.path, dict(self.headers), json.loads(raw) if raw else None))
         mode = self.server.mode
-        if mode == "empty_then_stream":
-            mode = "empty" if len(self.server.requests) == 1 else "stream"
+        if mode.endswith("_then_stream"):
+            mode = mode[:-len("_then_stream")] if len(self.server.requests) == 1 else "stream"
+        elif mode == "thinking_only_then_json":
+            mode = "thinking_only_json" if len(self.server.requests) == 1 else "json"
         if mode == "timeout":
             time.sleep(0.2)
         status = 429 if mode in ("rate_limit", "error_drip") else 302 if mode == "redirect" else 200
         self.send_response(status)
-        self.send_header("Content-Type", "text/event-stream" if mode in ("stream", "truncated", "stream_error", "empty", "empty_then_stream") else "application/json")
+        self.send_header("Content-Type", "text/event-stream" if mode in STREAM_MODES else "application/json")
         if mode == "rate_limit":
             self.send_header("Retry-After", "3")
         if mode == "redirect":
@@ -179,6 +209,10 @@ class Fixture(BaseHTTPRequestHandler):
             return
         if mode == "empty":
             values = [MESSAGE_START, *END]
+        elif mode == "thinking_only":
+            values = THINKING_ONLY
+        elif mode == "truncated_tool":
+            values = TRUNCATED_TOOL
         elif mode in ("stream", "truncated", "stream_error"):
             values = BROKEN if mode == "stream" else BROKEN[:-1] if mode == "truncated" else [MESSAGE_START, event("error", error={"type": "overloaded_error", "message": "upstream-secret local-token"})]
         else:
@@ -193,6 +227,8 @@ class Fixture(BaseHTTPRequestHandler):
             body = encode({"input_tokens": 10})
         elif mode == "empty_json":
             body = encode({"type": "message", "content": []})
+        elif mode == "thinking_only_json":
+            body = encode({"type": "message", "content": [{"type": "thinking", "thinking": "fixture", "signature": "opaque"}]})
         else:
             body = encode({"type": "message", "content": [{"type": "text", "text": "OK"}, {"type": "thinking", "thinking": "fixture", "signature": "opaque"}]})
         try:
@@ -452,10 +488,86 @@ class HTTPTests(unittest.TestCase):
             self.assertIn(b"empty completion", raw)
             self.assertEqual(len(fixture.requests), 2)
 
-    def test_empty_json_message_fails_without_retry(self):
+    def test_empty_json_message_is_retried_once_then_surfaced(self):
         with servers(mode="empty_json") as (adapter, fixture):
             self.assertEqual(request(adapter, payload={"model": "test", "max_tokens": 8192, "stream": False})[0], 502)
+            self.assertEqual(len(fixture.requests), 2)
+
+    def test_nonstream_thinking_only_is_retried_with_thinking_disabled(self):
+        payload = {"model": "test", "max_tokens": 8192, "stream": False, "messages": []}
+        with servers(mode="thinking_only_then_json") as (adapter, fixture):
+            status, _, raw = request(adapter, payload)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(fixture.requests), 2)
+            self.assertIn({"type": "text", "text": "OK"}, json.loads(raw)["content"])
+            self.assertEqual(fixture.requests[0][2]["thinking"], {"type": "enabled", "budget_tokens": 4096})
+            self.assertEqual(fixture.requests[1][2]["thinking"], {"type": "disabled"})
+
+    def test_no_tools_thinking_only_stream_retries_with_thinking_disabled(self):
+        payload = {"model": "test", "max_tokens": 8192, "stream": True, "tools": [], "messages": []}
+        with servers(mode="thinking_only_then_stream") as (adapter, fixture):
+            status, _, raw = request(adapter, payload)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(fixture.requests), 2)
+            events = list(sse_events(io.BytesIO(raw), time.monotonic() + 1))
+            self.assertIn({"type": "text", "text": "OK"}, assembled(events))
+            self.assertEqual(fixture.requests[0][2]["thinking"], {"type": "enabled", "budget_tokens": 4096})
+            self.assertEqual(fixture.requests[1][2]["thinking"], {"type": "disabled"})
+        with servers(mode="thinking_only") as (adapter, fixture):
+            status, _, raw = request(adapter, payload)
+            self.assertEqual(status, 502)
+            self.assertIn(b"empty completion", raw)
+            self.assertEqual(len(fixture.requests), 2)
+            self.assertEqual(fixture.requests[1][2]["thinking"], {"type": "disabled"})
+
+    def test_no_tools_hold_keeps_thinking_until_text_arrives(self):
+        payload = {"model": "test", "max_tokens": 8192, "stream": True, "tools": [], "messages": []}
+        with servers(mode="stream") as (adapter, fixture):
+            status, _, raw = request(adapter, payload)
+            self.assertEqual(status, 200)
+            events = list(sse_events(io.BytesIO(raw), time.monotonic() + 1))
+            self.assertEqual([b["type"] for b in assembled(events)], ["thinking", "text"])
+            self.assertEqual(fixture.requests[0][2]["thinking"], {"type": "enabled", "budget_tokens": 4096})
+
+    def test_buffer_mode_retries_midstream_drop_and_replays_complete_stream(self):
+        with servers(mode="truncated_then_stream", buffer_stream=True) as (adapter, fixture):
+            status, _, raw = request(adapter)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(fixture.requests), 2)
+            events = list(sse_events(io.BytesIO(raw), time.monotonic() + 1))
+            self.assertEqual(events, repair(BROKEN))
+        with servers(mode="stream", buffer_stream=True) as (adapter, fixture):
+            status, _, raw = request(adapter)
+            self.assertEqual(status, 200)
             self.assertEqual(len(fixture.requests), 1)
+            self.assertEqual(list(sse_events(io.BytesIO(raw), time.monotonic() + 1)), repair(BROKEN))
+
+    def test_buffer_mode_exhausted_drop_surfaces_error_without_partial_replay(self):
+        with servers(mode="truncated", buffer_stream=True) as (adapter, fixture):
+            status, _, raw = request(adapter)
+            self.assertEqual(status, 502)
+            self.assertEqual(len(fixture.requests), 2)
+            self.assertNotIn(b"content_block_start", raw)
+
+    def test_buffer_mode_thinking_only_retries_with_thinking_disabled(self):
+        payload = {"model": "test", "max_tokens": 8192, "stream": True, "tools": [], "messages": []}
+        with servers(mode="thinking_only_then_stream", buffer_stream=True) as (adapter, fixture):
+            status, _, raw = request(adapter, payload)
+            self.assertEqual(status, 200)
+            self.assertEqual(len(fixture.requests), 2)
+            self.assertEqual(fixture.requests[1][2]["thinking"], {"type": "disabled"})
+            events = list(sse_events(io.BytesIO(raw), time.monotonic() + 1))
+            self.assertIn({"type": "text", "text": "OK"}, assembled(events))
+
+    def test_truncated_tool_call_emits_explicit_actionable_error(self):
+        with servers("truncated_tool") as (adapter, _):
+            status, _, raw = request(adapter)
+            self.assertEqual(status, 200)
+            values = list(sse_events(io.BytesIO(raw), time.monotonic() + 1))
+            self.assertEqual(values[-1]["type"], "error")
+            self.assertIn("truncated a tool call", values[-1]["error"]["message"])
+            self.assertIn("smaller", values[-1]["error"]["message"])
+            self.assertNotIn("message_stop", [e["type"] for e in values])
 
     def test_connection_limit_and_recovery(self):
         with servers(max_connections=1) as (adapter, fixture):

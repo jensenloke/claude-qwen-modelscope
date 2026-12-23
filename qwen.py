@@ -106,6 +106,10 @@ def setup(args):
         output_cap = 16384  # both modes; an 8192 plain cap truncated large single tool inputs mid-call
         env.update({"ANTHROPIC_MODEL": options.model, "CLAUDE_CODE_MAX_CONTEXT_TOKENS": str(options.context - output_cap),
                     "CLAUDE_CODE_MAX_OUTPUT_TOKENS": str(output_cap),
+                    # The client must outlive the adapter's 900s request deadline;
+                    # otherwise Claude Code aborts while the adapter is still holding
+                    # or retrying the first content block on a long thinking ramp.
+                    "API_TIMEOUT_MS": "900000",
                     "CLAUDE_CODE_EXTRA_BODY": json.dumps({"thinking": {"type": "disabled"} if index == 0 else {"type": "enabled", "budget_tokens": 4096}}, separators=(",", ":"))})
         env["ANTHROPIC_DEFAULT_MODEL"] = options.model
         env["CLAUDE_CODE_SUBAGENT_MODEL"] = options.model
@@ -189,8 +193,22 @@ def doctor(args):
 def launch(args):
     config = configuration()
     key = token(Path(os.environ.get("MODELSCOPE_KEY_FILE", config["key_file"])).read_text())
-    thinking = bool(args and args[0] == "--thinking")
-    if thinking:
+    # The launcher owns --thinking entirely: Claude Code 2.1.347 turned it into
+    # --thinking <enabled|adaptive|disabled> and 2.1.356 removed it, so a mode word
+    # must never leak through as a positional prompt. Bare --thinking means enabled;
+    # "disabled" selects the plain profile. The adapter sets the wire thinking param.
+    thinking = False
+    if args and args[0] == "--thinking":
+        args = args[1:]
+        thinking = True
+        if args and args[0] in ("enabled", "adaptive", "disabled"):
+            thinking = args[0] != "disabled"
+            args = args[1:]
+    elif args and args[0].startswith("--thinking="):
+        mode = args[0].split("=", 1)[1]
+        if mode not in ("enabled", "adaptive", "disabled"):
+            raise ValueError("--thinking mode must be enabled, adaptive, or disabled")
+        thinking = mode != "disabled"
         args = args[1:]
     env = os.environ.copy()
     for name in (*SECRET_ENV, "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):

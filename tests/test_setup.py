@@ -38,6 +38,7 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(data["alwaysThinkingEnabled"], thinking)
             self.assertEqual(data["env"]["CLAUDE_CODE_MAX_OUTPUT_TOKENS"], "16384")
             self.assertEqual(data["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "983616")  # window minus output cap
+            self.assertEqual(data["env"]["API_TIMEOUT_MS"], "900000")  # outlives the adapter's 900s deadline
             self.assertNotIn("ANTHROPIC_API_KEY", data["env"])
             self.assertFalse((self.home / name / ".claude.json").exists())
         self.assertEqual((self.home / ".config/claude-qwen/modelscope-api-key").stat().st_mode & 0o777, 0o600)
@@ -104,6 +105,23 @@ class SetupTests(unittest.TestCase):
         self.assertIsNone(d["api_key"])
         self.assertNotEqual(d["auth"], "disposable-modelscope-fixture")
         self.assertTrue(d["auth"])
+
+    def test_thinking_mode_arguments_are_consumed_by_the_launcher(self):
+        # Claude Code 2.1.347 made --thinking take a mode word and 2.1.356 removed
+        # the flag; the launcher must never leak the mode as a positional prompt.
+        self.setup()
+        for args, thinking in [(["--thinking", "enabled"], True), (["--thinking", "adaptive"], True),
+                               (["--thinking", "disabled"], False), (["--thinking=enabled"], True),
+                               (["--thinking=disabled"], False), (["--thinking"], True)]:
+            with self.subTest(args=args):
+                r = self.run_cli(*args, "-p", "fixture prompt")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                d = json.loads(r.stdout)
+                self.assertEqual(d["args"], ["-p", "fixture prompt"])
+                self.assertEqual(d["profile"], str(self.home / (".claude-qwen-thinking" if thinking else ".claude-qwen")))
+        r = self.run_cli("--thinking=bogus", "-p", "fixture")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("enabled, adaptive, or disabled", r.stderr)
 
     def test_reconfiguration_preserves_unrelated_preferences_and_mcp(self):
         self.setup()

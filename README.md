@@ -25,7 +25,7 @@ or **[PNG](assets/repository-qr.png)**. Both point to this public repository.
 | Feature | How |
 | --- | --- |
 | Plain Qwen 4 session | `claude-qwen` |
-| Fixed-budget thinking | `claude-qwen --thinking` |
+| Fixed-budget thinking | `claude-qwen --thinking` (also `--thinking enabled\|adaptive\|disabled`) |
 | Brave web/news search | Optional `add-brave` command; bring your own Brave key |
 | Browser automation and debugging | Optional `add-devtools`; separate Chrome profile |
 | Claude in Chrome extension | [Separate Anthropic-account instructions](docs/browser.md); unavailable in ModelScope API-key sessions |
@@ -98,6 +98,21 @@ Put `--thinking` first. Remaining arguments go to Claude Code:
 claude-qwen --thinking -p 'Explain the README in this directory.'
 ```
 
+The launcher owns `--thinking` entirely. Claude Code 2.1.347 changed its own
+`--thinking` flag to require a mode word, and 2.1.356 removed it; the launcher
+accepts the same forms so the mode word never leaks through as a prompt:
+
+```sh
+claude-qwen --thinking            # thinking profile (bare form = enabled)
+claude-qwen --thinking enabled    # thinking profile
+claude-qwen --thinking adaptive   # thinking profile (fixed budget; see below)
+claude-qwen --thinking disabled   # plain profile
+```
+
+`adaptive` is accepted for muscle-memory compatibility but still selects the
+fixed-budget thinking profile; the adapter, not Claude Code's effort setting,
+controls the wire thinking parameter.
+
 Your usual `claude` command stays separate. Histories and MCP logins belong to
 their selected profile. Use ordinary Claude permissions; setup does not enable
 bypass/auto-approval. Add your own skills/MCPs deliberately after the first test.
@@ -147,7 +162,38 @@ CLAUDE_QWEN_THINKING_BUDGET=8192 claude-qwen --thinking
 ```
 
 Accepted budgets: 1,024–15,360. Claude's displayed effort preference is not the
-switch for this fixed-budget mode.
+switch for this fixed-budget mode. The adapter is authoritative for the wire
+`thinking` parameter: the profile's `CLAUDE_CODE_EXTRA_BODY` thinking entry and
+any per-model effort preference do not change the budget it sends.
+
+Setup also sets `API_TIMEOUT_MS=900000` in both profiles so the client outlives
+the adapter's 900-second request deadline. Without it, Claude Code can abort a
+request while the adapter is still holding or retrying the first content block
+on a long thinking ramp (seen as "Request timed out … set API_TIMEOUT_MS").
+
+### Resilience: empty summaries, dropped streams, truncated tool calls
+
+- **Empty or thinking-only completions** are retried once before surfacing an
+  explicit error, for streaming and non-streaming requests alike. Requests with
+  no executable tools — compaction and other utility calls — hold the stream
+  until actual text or a tool call exists, and their retry disables thinking so
+  a thinking-only response cannot kill compaction with "summarization produced
+  empty response".
+- **Dropped mid-stream responses** cannot be retried once content has reached
+  the client. For long tool-heavy turns you can opt into full buffering:
+
+  ```sh
+  CLAUDE_QWEN_BUFFER_STREAM=1 claude-qwen --thinking
+  ```
+
+  The adapter then holds the entire response until it completes and retries a
+  dropped or malformed stream once within the request deadline. Trade-off: no
+  live token-by-token output in that session.
+- **Truncated tool calls** (output cap reached mid-`tool_use`, previously
+  surfaced as misleading "required parameter missing" validation errors) now
+  produce an explicit error telling the model to retry with smaller tool
+  inputs. Keep single Write/Edit payloads well under the 16,384-token output
+  cap; thinking and text share that cap.
 
 ## 4. Optional: Brave search
 
@@ -198,10 +244,11 @@ Malformed/truncated streams produce explicit errors.
 Each session runs an authenticated loopback server on a random port.
 Claude receives a temporary token; the upstream key stays in the adapter.
 The adapter ends with the foreground CLI, verifies upstream TLS, refuses redirects,
-and bounds bodies, connections, buffers and timeouts. It retries only a request
-whose upstream response contained no content at all (an empty completion);
-any response that produced content is never retried.
-Background/cloud/desktop launches are unsupported in both modes.
+and bounds bodies, connections, buffers and timeouts. It retries a request whose
+upstream response carried no usable content (empty or thinking-only); no-tool
+requests retry with thinking disabled. Once content has reached the client,
+nothing is retried unless `CLAUDE_QWEN_BUFFER_STREAM=1` holds the whole response
+first. Background/cloud/desktop launches are unsupported in both modes.
 No daemon is installed. See the code and fixture tests for the exact bounds.
 
 The adapter bounds images in both modes: any base64 image block above 120,000
@@ -255,9 +302,22 @@ repo's launcher must also update that deployed copy. See the
 - **Compaction says “summarization produced empty response”:** update this checkout
   and restart using `claude-qwen --thinking --resume SESSION_ID` (omit `--thinking`
   for a plain-mode session). Run `/compact` again. The adapter keeps summary
-  instructions separate from preceding tool results and respects the compactor's
-  empty tool catalog. Existing history is preserved; `/clear` discards active
+  instructions separate from preceding tool results, respects the compactor's
+  empty tool catalog, and retries a thinking-only summary once with thinking
+  disabled. Existing history is preserved; `/clear` discards active
   context and should not be the first recovery step.
+- **“Server error / Connection lost mid-response”:** the upstream stream dropped
+  after content reached the client; the turn cannot be resumed. Re-prompt, or run
+  long tool-heavy sessions with `CLAUDE_QWEN_BUFFER_STREAM=1` so dropped streams
+  are retried before anything is shown.
+- **“Required parameter … missing” on Write/Edit:** usually a tool call truncated
+  at the output cap. Current adapters surface an explicit truncation error instead;
+  split large file writes into smaller chunks.
+- **Artifact / claude.ai connectors:** unavailable in these API-key profiles
+  (they require a claude.ai login). Write files locally instead.
+- **Auto permission mode notice:** Claude Code's auto-mode classifier needs a
+  Claude model; through this gateway it stays on legacy billing and eventually
+  asks for confirmation. Use the default/manual permission mode here.
 - **MCP says Connected but a call fails:** check that service's key/quota, executable
   requirements and actual tool result; a handshake proves discovery only.
 - **Moved checkout or Claude executable:** rerun setup from the new checkout and
