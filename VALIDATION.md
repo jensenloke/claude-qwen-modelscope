@@ -1,5 +1,30 @@
 # Verification
 
+## Stream resilience and thinking-flag rollout — 23 December 2026
+
+- Claude Code 2.1.356 (matches the current npm latest), macOS, ModelScope
+  `Qwen-Ambassador/Qwen4-Max`, 1M configured client window.
+- 57 disposable-fixture tests pass, including nine new regressions:
+  thinking-only retries (stream and JSON), no-tools usable-content hold,
+  buffer-mode replay/mid-stream retry/exhaustion, truncated-tool detection
+  (incomplete trailing tool only), launcher thinking-mode argument forms,
+  and `API_TIMEOUT_MS` alignment.
+- Live checks, all through the installed launcher:
+  - `doctor --live` and `doctor --live --thinking` returned the exact marker.
+  - `--thinking enabled -p …` performed a native Read → Edit → Read on a
+    disposable file; the edit and read-back were independently checked.
+  - A `CLAUDE_QWEN_BUFFER_STREAM=1` thinking session returned the exact marker.
+  - A compaction-shaped live request (`tools=[]`, summarization instruction)
+    returned thinking + text blocks and a 1,371-character summary with no tool
+    call; the usable-content hold released on text as designed.
+- Limits: a live mid-stream drop cannot be forced on demand, so buffer-mode
+  retry is fixture-verified only. The thinking-only retry path is likewise
+  fixture-verified; the live compaction-shaped request succeeded on its first
+  attempt. Full-1M requests, native screenshot/image workflows and Linux/WSL
+  remain unqualified as before. Claude Code 2.1.356 notes that its auto-mode
+  classifier requires a Claude model; through this gateway auto mode stays on
+  legacy behavior — use the default/manual permission mode.
+
 ## Qwen 4 compaction recovery — 26 November 2026
 
 - Reproduced `summarization produced empty response` on a fork of an affected

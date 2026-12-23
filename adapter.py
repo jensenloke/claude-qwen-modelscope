@@ -19,7 +19,7 @@ import zlib
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from protocol import ProtocolError, StreamRepair, normalize_message, sse_events
+from protocol import ProtocolError, StreamRepair, has_usable_content, normalize_message, sse_events, usable_stream_event
 
 UPSTREAM = "https://api-inference.modelscope.ai"
 MAX_BODY = 64 * 1024 * 1024
@@ -44,6 +44,7 @@ class Config:
     max_body: int = MAX_BODY
     max_image_chars: int = MAX_IMAGE_CHARS
     max_connections: int = 16
+    buffer_stream: bool = False
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -397,6 +398,24 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.error(502, "api_error", "ModelScope connection failed")
 
+    def build_request(self, payload, route, thinking):
+        config = self.server.config
+        body = payload
+        if payload is not None and route == "/v1/messages":
+            body = {**payload, "thinking": ({"type": "enabled", "budget_tokens": config.budget}
+                                            if thinking else {"type": "disabled"})}
+            if thinking:
+                body["max_tokens"] = max(payload["max_tokens"], config.budget + 1024)
+        headers = {"x-api-key": config.upstream_key, "Content-Type": "application/json",
+                   "anthropic-version": self.headers.get("anthropic-version", "2023-06-01"),
+                   "Accept-Encoding": "identity"}
+        for key in ("anthropic-beta", "User-Agent"):
+            if self.headers.get(key):
+                headers[key] = self.headers[key]
+        return urllib.request.Request(config.upstream_url + self.path,
+                                      data=encode(body) if body is not None else None,
+                                      headers=headers, method=self.command)
+
     def _handle_request(self):
         if not self.authorize():
             return
@@ -404,7 +423,7 @@ class Handler(BaseHTTPRequestHandler):
         if route is None:
             return self.error(404, "not_found_error", "This adapter only supports Messages, token counting, and model discovery")
         config = self.server.config
-        payload, wants_stream = None, False
+        payload, wants_stream, no_tools = None, False, False
         if self.command == "POST":
             try:
                 payload = self.read_payload()
@@ -424,50 +443,61 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(payload.get("stream", False), bool):
                     return self.error(400, "invalid_request_error", "stream must be a boolean")
                 wants_stream = payload.get("stream", False)
-                payload["thinking"] = ({"type": "enabled", "budget_tokens": config.budget}
-                                       if config.thinking_enabled else {"type": "disabled"})
-                payload["max_tokens"] = max(maximum, config.budget + 1024) if config.thinking_enabled else maximum
-        headers = {"x-api-key": config.upstream_key, "Content-Type": "application/json",
-                   "anthropic-version": self.headers.get("anthropic-version", "2023-06-01"),
-                   "Accept-Encoding": "identity"}
-        for key in ("anthropic-beta", "User-Agent"):
-            if self.headers.get(key):
-                headers[key] = self.headers[key]
-        request = urllib.request.Request(config.upstream_url + self.path,
-                                         data=encode(payload) if payload is not None else None,
-                                         headers=headers, method=self.command)
+                # Compaction and other utility requests carry no executable tools.
+                # They must yield text, not a thinking-only or empty response.
+                no_tools = not payload.get("tools")
         deadline = time.monotonic() + config.total_timeout
-        # An empty completion (HTTP 200 with no content blocks) used to end the turn
-        # silently. Nothing is streamed to the client until the first content block,
-        # so an empty response is retried once, then surfaced as an explicit error.
-        for attempt in range(2 if wants_stream else 1):
-            upstream = self.open_upstream(request, deadline)
-            if upstream is None:
-                return
-            with upstream, response_deadline(upstream, deadline - time.monotonic()) as expired:
-                content_type = upstream.headers.get_content_type()
-                if wants_stream:
-                    if content_type != "text/event-stream":
-                        return self.error(502, "api_error", "ModelScope did not return an event stream")
-                    if self.forward_stream(upstream, deadline):
-                        return
-                else:
-                    raw = upstream.read(config.max_body + 1)
-                    if expired.is_set():
-                        raise TimeoutError("ModelScope request exceeded its time limit")
-                    if len(raw) > config.max_body:
-                        raise ProtocolError("ModelScope response exceeded its size limit")
-                    if content_type != "application/json":
-                        raise ProtocolError("ModelScope did not return JSON")
-                    value = json.loads(raw)
-                    if route == "/v1/messages":
-                        value = normalize_message(value)
-                        if not value.get("content"):
-                            return self.error(502, "api_error", "ModelScope returned an empty completion")
-                    return self.reply(upstream.status, self.redact(encode(value)), headers=upstream.headers.items())
-                if attempt == 0 and time.monotonic() + config.idle_timeout < deadline:
+        # An empty or thinking-only completion used to end the turn silently (or
+        # kill compaction with "summarization produced empty response"). Nothing is
+        # streamed to the client until usable content exists, so such responses are
+        # retried once — with thinking disabled for no-tool requests — then surfaced
+        # as an explicit error. In buffer mode a mid-stream failure is also retried.
+        attempts = 2 if route == "/v1/messages" else 1
+        for attempt in range(attempts):
+            thinking = config.thinking_enabled and not (no_tools and attempt > 0)
+            request = self.build_request(payload, route, thinking)
+            try:
+                upstream = self.open_upstream(request, deadline)
+                if upstream is None:
+                    return
+                with upstream, response_deadline(upstream, deadline - time.monotonic()) as expired:
+                    content_type = upstream.headers.get_content_type()
+                    if wants_stream:
+                        if content_type != "text/event-stream":
+                            return self.error(502, "api_error", "ModelScope did not return an event stream")
+                        if config.buffer_stream:
+                            collected = self.collect_stream(upstream, deadline)
+                            if collected is not None:
+                                self.replay_stream(upstream, collected)
+                                return
+                        elif self.forward_stream(upstream, deadline, require_usable=no_tools):
+                            return
+                    else:
+                        raw = upstream.read(config.max_body + 1)
+                        if expired.is_set():
+                            raise TimeoutError("ModelScope request exceeded its time limit")
+                        if len(raw) > config.max_body:
+                            raise ProtocolError("ModelScope response exceeded its size limit")
+                        if content_type != "application/json":
+                            raise ProtocolError("ModelScope did not return JSON")
+                        value = json.loads(raw)
+                        if route == "/v1/messages":
+                            value = normalize_message(value)
+                            if not has_usable_content(value):
+                                if attempt + 1 < attempts and time.monotonic() + config.idle_timeout < deadline:
+                                    continue
+                                return self.error(502, "api_error", "ModelScope returned an empty completion")
+                        return self.reply(upstream.status, self.redact(encode(value)), headers=upstream.headers.items())
+            except (TimeoutError, socket.timeout, ProtocolError, OSError, urllib.error.URLError):
+                # Buffer mode holds the whole response, so transport and protocol
+                # failures before replay are retryable within the request deadline.
+                if (config.buffer_stream and wants_stream and not self.responded
+                        and attempt + 1 < attempts and time.monotonic() + config.idle_timeout < deadline):
                     continue
-                return self.error(502, "api_error", "ModelScope returned an empty completion")
+                raise
+            if attempt + 1 < attempts and time.monotonic() + config.idle_timeout < deadline:
+                continue
+            return self.error(502, "api_error", "ModelScope returned an empty completion")
 
     def open_upstream(self, request, deadline):
         """Open the upstream request; on an HTTP error, pass it to the client and return None."""
@@ -496,17 +526,61 @@ class Handler(BaseHTTPRequestHandler):
                         self.reply(error.code, encode(detail), headers=error.headers.items())
                 return None
 
-    def forward_stream(self, upstream, deadline):
-        """Stream the repaired events, holding everything back until the first
-        content block. Returns True when content was forwarded to the client."""
+    def forward_stream(self, upstream, deadline, require_usable=False):
+        """Stream the repaired events, holding everything back until content the
+        client can use exists. With require_usable (no-tool requests such as
+        compaction), thinking blocks alone do not release the hold: a thinking-only
+        response stays retryable. Returns True when content reached the client."""
         repair = StreamRepair()
         held = []
+
+        def released(items):
+            if any(item.get("type") == "error" for item in items):
+                return True
+            if require_usable:
+                return any(usable_stream_event(item) for item in items)
+            return any(item.get("type") == "content_block_start" for item in items)
+
         for event in sse_events(upstream, deadline):
             held.extend(repair.feed(event))
-            if any(item.get("type") in ("content_block_start", "error") for item in held):
+            if released(held):
                 break
-        if not any(item.get("type") in ("content_block_start", "error") for item in held):
+        if not released(held):
             return False
+        self.begin_stream(upstream)
+        for fixed in held:
+            self.emit(fixed)
+        for event in sse_events(upstream, deadline):
+            for fixed in repair.feed(event):
+                self.emit(fixed)
+        repair.finish()
+        return True
+
+    def collect_stream(self, upstream, deadline):
+        """Buffer mode: hold the entire repaired stream until message_stop so a
+        mid-stream failure stays retryable. Returns None for an unusable (empty or
+        thinking-only) response; explicit error events are kept for replay."""
+        repair = StreamRepair()
+        events, size = [], 0
+        for event in sse_events(upstream, deadline):
+            for fixed in repair.feed(event):
+                events.append(fixed)
+                size += len(encode(fixed))
+                if size > self.server.config.max_body:
+                    raise ProtocolError("ModelScope buffered response exceeded its size limit")
+        repair.finish()
+        if any(event.get("type") == "error" for event in events):
+            return events
+        if not any(usable_stream_event(event) for event in events):
+            return None
+        return events
+
+    def replay_stream(self, upstream, events):
+        self.begin_stream(upstream)
+        for fixed in events:
+            self.emit(fixed)
+
+    def begin_stream(self, upstream):
         config = self.server.config
         self.responded, self.close_connection, self.streaming = True, True, True
         self.connection.settimeout(config.idle_timeout)
@@ -518,13 +592,6 @@ class Handler(BaseHTTPRequestHandler):
             if key.lower() in SAFE_HEADERS:
                 self.send_header(key, self.redact(value.encode()).decode())
         self.end_headers()
-        for fixed in held:
-            self.emit(fixed)
-        for event in sse_events(upstream, deadline):
-            for fixed in repair.feed(event):
-                self.emit(fixed)
-        repair.finish()
-        return True
 
     def emit(self, event):
         raw = self.redact(encode(event))
@@ -615,7 +682,9 @@ def main(args):
             raise ValueError("Missing ModelScope key; launch with claude-qwen")
         home = Path.home()
         profile = session_profile(home, thinking)
-        return run_session(args, Config(key, secrets.token_urlsafe(32), budget=budget, thinking_enabled=thinking),
+        buffer_stream = os.environ.get("CLAUDE_QWEN_BUFFER_STREAM", "0") == "1"
+        return run_session(args, Config(key, secrets.token_urlsafe(32), budget=budget, thinking_enabled=thinking,
+                                        buffer_stream=buffer_stream),
                            profile, Path(os.environ["CLAUDE_QWEN_CLAUDE_BIN"]))
     except (ValueError, OSError) as error:
         # All ValueErrors originate in our own configuration validation.

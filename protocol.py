@@ -59,6 +59,7 @@ class StreamRepair:
         self.current, self.next_index = None, 0
         self.started, self.terminal = None, False
         self.pending_bytes, self.max_pending = 0, max_pending
+        self.last_closed = None
 
     def _close(self):
         if self.current is not None:
@@ -114,6 +115,7 @@ class StreamRepair:
                 break
             events += self._close()
             self.order.popleft()
+            self.last_closed = (meta.get("type"), block["json"], meta.get("input"))
             # Retain the index to reject duplicate starts, but discard all payloads.
             self.blocks[source] = None
         return events
@@ -149,7 +151,7 @@ class StreamRepair:
             if not isinstance(meta, dict) or not isinstance(meta.get("type"), str):
                 raise ProtocolError("ModelScope sent an invalid content block")
             self.blocks[source] = {"meta": meta, "pending": deque(), "initialized": False,
-                                   "meta_used": False, "stopped": False, "tool_emitted": False}
+                                   "meta_used": False, "stopped": False, "tool_emitted": False, "json": ""}
             self.order.append(source)
             return self._drain()
         if kind in ("content_block_delta", "content_block_stop"):
@@ -166,6 +168,8 @@ class StreamRepair:
                 self.pending_bytes += size
                 if self.pending_bytes > self.max_pending:
                     raise ProtocolError("ModelScope parallel content exceeded its buffer limit")
+                if delta.get("type") == "input_json_delta" and isinstance(delta.get("partial_json"), str):
+                    block["json"] += delta["partial_json"]
                 block["pending"].append((delta, size))
             else:
                 block["stopped"] = True
@@ -173,14 +177,58 @@ class StreamRepair:
         if kind in ("message_delta", "message_stop"):
             if self.order:
                 raise ProtocolError("ModelScope ended a message with unfinished content blocks")
-            if kind == "message_stop":
-                self.terminal = True
+            if kind == "message_delta":
+                if (event.get("delta") or {}).get("stop_reason") == "max_tokens" and self.last_closed:
+                    block_type, tool_json, meta_input = self.last_closed
+                    if block_type == "tool_use" and not _complete_tool_input(tool_json, meta_input):
+                        # A truncated tool call reaches the client as a missing-parameter
+                        # validation error, which sends the model into retry loops. Surface
+                        # an explicit, actionable error instead of the broken tool block.
+                        self.terminal = True
+                        return [{"type": "error", "error": {"type": "api_error", "message":
+                                 "ModelScope truncated a tool call at the output token limit"
+                                 " (stop_reason=max_tokens); its input JSON is incomplete."
+                                 " Retry with smaller tool inputs: split large Write/Edit"
+                                 " payloads into smaller chunks."}}]
+                return [event]
+            self.terminal = True
         # Preserve future event types rather than silently removing capabilities.
         return [event]
 
     def finish(self):
         if not self.terminal:
             raise ProtocolError("ModelScope stream ended before message_stop")
+
+
+def _complete_tool_input(tool_json, meta_input):
+    if isinstance(meta_input, dict) and meta_input:
+        return True
+    try:
+        json.loads(tool_json)
+        return bool(tool_json)
+    except ValueError:
+        return False
+
+
+def usable_stream_event(event):
+    """True for events that prove the response carries text or a tool call.
+
+    Thinking-only responses are not usable: Claude Code's compaction reads them
+    as an empty summary. Used to hold no-tool requests until real content exists.
+    """
+    kind = event.get("type")
+    if kind == "content_block_start":
+        return (event.get("content_block") or {}).get("type") == "tool_use"
+    if kind == "content_block_delta":
+        delta = event.get("delta") or {}
+        return delta.get("type") == "text_delta" and bool(delta.get("text"))
+    return False
+
+
+def has_usable_content(message):
+    return any(isinstance(b, dict) and (b.get("type") == "tool_use"
+               or (b.get("type") == "text" and b.get("text")))
+               for b in message.get("content", []))
 
 
 def normalize_message(message):
