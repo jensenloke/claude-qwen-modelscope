@@ -410,6 +410,32 @@ class HTTPTests(unittest.TestCase):
             self.assertIsInstance(sent["messages"][0]["content"], str)
             self.assertEqual(sent["tools"][0]["name"], "Read")
 
+    def test_effort_level_sets_the_budget_on_each_request(self):
+        def ask(adapter, **extra):
+            payload = {"model": "test", "max_tokens": 16384, "messages": [], **extra}
+            self.assertEqual(request(adapter, payload)[0], 200)
+
+        levels = [("low", 4096), ("xhigh", 12288), ("medium", 6144), ("max", 12288), ("high", 8192), ("made-up", 4096)]
+        with servers(mode="json") as (adapter, fixture):
+            for level, budget in levels:  # one adapter: a mid-session change needs no restart
+                with self.subTest(level=level):
+                    ask(adapter, output_config={"effort": level})
+                    sent = fixture.requests[-1][2]
+                    self.assertEqual(sent["thinking"], {"type": "enabled", "budget_tokens": budget})
+                    self.assertGreaterEqual(sent["max_tokens"] - budget, 4096)
+            for output in (None, {}, {"effort": None}, {"effort": ["low"]}, "high"):
+                with self.subTest(output=output):
+                    ask(adapter, output_config=output)
+                    self.assertEqual(fixture.requests[-1][2]["thinking"]["budget_tokens"], 4096)
+            ask(adapter, max_tokens=512, output_config={"effort": "xhigh"})
+            self.assertEqual(fixture.requests[-1][2]["max_tokens"], 12288 + 1024)
+        with servers(mode="json", budget=6000, follow_effort=False) as (adapter, fixture):
+            ask(adapter, output_config={"effort": "xhigh"})
+            self.assertEqual(fixture.requests[-1][2]["thinking"]["budget_tokens"], 6000)
+        with servers(mode="json", thinking_enabled=False) as (adapter, fixture):
+            ask(adapter, output_config={"effort": "xhigh"})
+            self.assertEqual(fixture.requests[-1][2]["thinking"], {"type": "disabled"})
+
     def test_live_http_repair_and_fixed_upstream_auth(self):
         with servers() as (adapter, fixture):
             status, _, raw = request(adapter)

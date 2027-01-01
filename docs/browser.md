@@ -4,7 +4,7 @@
 
 ```sh
 claude-qwen add-devtools
-claude-qwen --thinking
+claude-qwen
 ```
 
 Restart the CLI after adding the server. `/mcp` should list `chrome-devtools`.

@@ -14,11 +14,10 @@ import uuid
 ROOT = Path(__file__).resolve().parent
 UPSTREAM = "https://api-inference.modelscope.ai"
 DEFAULT_MODEL = "Qwen-Ambassador/Qwen4-Max"
-# ModelScope's Messages route enforces a thinking token budget but ignores effort
-# levels, so the launcher's named levels are budgets within the 16,384 output cap.
-THINKING_LEVELS = {"low": 4096, "high": 8192}
+# Claude Code's effort levels. The adapter turns the level on each request into a
+# thinking budget, so a level here only sets where the session starts.
+THINKING_LEVELS = ("low", "medium", "high", "xhigh", "max")
 THINKING_MODES = ("enabled", "adaptive", "disabled", *THINKING_LEVELS)
-UNSUPPORTED_LEVELS = ("minimal", "medium", "xhigh", "max")
 SECRET_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS")
 
 
@@ -191,7 +190,7 @@ def doctor(args):
             raise ValueError("Profile model differs; rerun setup")
     print("Local configuration ready. Model: " + config["model"] + "; client context: " + str(config["context"]))
     if options.live:
-        return launch((["--thinking"] if options.thinking else []) + ["-p", "Reply exactly QWEN_CONNECTION_OK", "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--no-session-persistence", "--max-turns", "1", "--setting-sources", "user", "--settings", '{"disableAllHooks":true}'])
+        return launch(["--thinking", "enabled" if options.thinking else "disabled", "-p", "Reply exactly QWEN_CONNECTION_OK", "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}', "--no-session-persistence", "--max-turns", "1", "--setting-sources", "user", "--settings", '{"disableAllHooks":true}'])
     return 0
 
 
@@ -200,19 +199,17 @@ def launch(args):
     key = token(Path(os.environ.get("MODELSCOPE_KEY_FILE", config["key_file"])).read_text())
     # The launcher owns --thinking entirely: Claude Code 2.1.347 turned it into
     # --thinking <enabled|adaptive|disabled> and 2.1.356 removed it, so a mode word
-    # must never leak through as a positional prompt. Bare --thinking means enabled;
+    # must never leak through as a positional prompt. Thinking is on by default;
     # "disabled" selects the plain profile. The adapter sets the wire thinking param.
-    mode = "disabled"
+    mode = "enabled"
     if args and args[0] == "--thinking":
         args = args[1:]
-        mode = "enabled"
-        if args and args[0] in (*THINKING_MODES, *UNSUPPORTED_LEVELS):
+        if args and args[0] in (*THINKING_MODES, "minimal"):
             mode, args = args[0], args[1:]
     elif args and args[0].startswith("--thinking="):
         mode, args = args[0].split("=", 1)[1], args[1:]
     if mode not in THINKING_MODES:
-        raise ValueError("--thinking mode must be low, high, enabled, adaptive, or disabled; "
-                         "for another depth set CLAUDE_QWEN_THINKING_BUDGET")
+        raise ValueError("--thinking mode must be low, medium, high, xhigh, max, enabled, adaptive, or disabled")
     thinking = mode != "disabled"
     env = os.environ.copy()
     for name in (*SECRET_ENV, "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
@@ -221,7 +218,7 @@ def launch(args):
                 "ANTHROPIC_API_KEY": key, "CLAUDE_QWEN_CLAUDE_BIN": config["claude"],
                 "CLAUDE_QWEN_THINKING_MODE": "enabled" if thinking else "disabled"})
     if mode in THINKING_LEVELS:
-        env.setdefault("CLAUDE_QWEN_THINKING_BUDGET", str(THINKING_LEVELS[mode]))
+        args = ["--effort", mode, *args]
     command = [sys.executable, str(ROOT / "adapter.py")]
     os.execvpe(command[0], command + args, env)
 

@@ -44,9 +44,17 @@ class SetupTests(unittest.TestCase):
         self.assertEqual((self.home / ".config/claude-qwen/modelscope-api-key").stat().st_mode & 0o777, 0o600)
         self.assertTrue((self.home / ".local/bin/claude-qwen").is_symlink())
 
-    def test_plain_routing_uses_adapter_and_preserves_arguments(self):
+    def test_default_launch_thinks_and_preserves_arguments(self):
         self.setup()
         r = self.run_cli("-p", "a prompt with spaces")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        d = json.loads(r.stdout)
+        self.assertEqual(d["args"], ["-p", "a prompt with spaces"])
+        self.assertEqual(d["profile"], str(self.home / ".claude-qwen-thinking"))
+
+    def test_plain_routing_uses_adapter_and_preserves_arguments(self):
+        self.setup()
+        r = self.run_cli("--thinking", "disabled", "-p", "a prompt with spaces")
         self.assertEqual(r.returncode, 0, r.stderr)
         d = json.loads(r.stdout)
         self.assertEqual(d["args"], ["-p", "a prompt with spaces"])
@@ -123,30 +131,26 @@ class SetupTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("enabled, adaptive, or disabled", r.stderr)
 
-    def test_thinking_levels_set_the_budget(self):
+    def test_thinking_levels_set_the_starting_effort(self):
         self.setup()
         self.env.pop("CLAUDE_QWEN_THINKING_BUDGET", None)
-        for args, override, budget in [(["--thinking", "low"], None, "4096"), (["--thinking", "high"], None, "8192"),
-                                       (["--thinking=high"], None, "8192"), (["--thinking"], None, None),
-                                       (["--thinking", "high"], "2048", "2048")]:
-            with self.subTest(args=args, override=override):
-                if override:
-                    self.env["CLAUDE_QWEN_THINKING_BUDGET"] = override
-                r = self.run_cli(*args, "-p", "fixture prompt")
-                self.assertEqual(r.returncode, 0, r.stderr)
-                d = json.loads(r.stdout)
-                self.assertEqual(d["args"], ["-p", "fixture prompt"])
-                self.assertEqual(d["profile"], str(self.home / ".claude-qwen-thinking"))
-                self.assertEqual(d["budget"], budget)
-
-    def test_unsupported_levels_are_rejected_instead_of_becoming_a_prompt(self):
-        self.setup()
-        for level in ("minimal", "medium", "xhigh", "max"):
+        for level in ("low", "medium", "high", "xhigh", "max"):
             for args in (["--thinking", level], ["--thinking=" + level]):
                 with self.subTest(args=args):
-                    r = self.run_cli(*args)
-                    self.assertEqual(r.returncode, 1)
-                    self.assertIn("CLAUDE_QWEN_THINKING_BUDGET", r.stderr)
+                    r = self.run_cli(*args, "-p", "fixture prompt")
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    d = json.loads(r.stdout)
+                    self.assertEqual(d["args"], ["--effort", level, "-p", "fixture prompt"])
+                    self.assertEqual(d["profile"], str(self.home / ".claude-qwen-thinking"))
+                    self.assertIsNone(d["budget"])  # unset, so /effort stays in control
+
+    def test_unsupported_level_is_rejected_instead_of_becoming_a_prompt(self):
+        self.setup()
+        for args in (["--thinking", "minimal"], ["--thinking=minimal"]):
+            with self.subTest(args=args):
+                r = self.run_cli(*args)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("--thinking mode must be", r.stderr)
 
     def test_reconfiguration_preserves_unrelated_preferences_and_mcp(self):
         self.setup()
