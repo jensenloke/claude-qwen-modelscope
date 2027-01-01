@@ -1,5 +1,15 @@
 # Release notes
 
+## 2027-01-01 — Named thinking levels
+
+- `claude-qwen --thinking low` uses a 4,096-token thinking budget and
+  `claude-qwen --thinking high` uses 8,192. Plain `--thinking` is unchanged at
+  4,096, and `CLAUDE_QWEN_THINKING_BUDGET` overrides either level.
+- `minimal`, `medium`, `xhigh` and `max` now stop with an explanation. Previously
+  a word such as `--thinking xhigh` was passed to Claude Code as a prompt.
+- Documented that ModelScope's Messages route enforces thinking budgets but
+  ignores effort levels.
+
 ## 2026-12-23 — Stream resilience and thinking-flag compatibility
 
 Verified against Claude Code 2.1.356 (current latest) and ModelScope

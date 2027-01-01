@@ -17,7 +17,7 @@ class SetupTests(unittest.TestCase):
         self.home = Path(self.temp.name)
         self.env = {**os.environ, "HOME": str(self.home), "ANTHROPIC_AUTH_TOKEN": "conflicting-fixture", "CLAUDE_CODE_USE_BEDROCK": "1"}
         self.cli = self.home / "fake claude"
-        self.cli.write_text('#!' + sys.executable + '\nimport os,json,sys\nprint(json.dumps({"args":sys.argv[1:],"profile":os.environ.get("CLAUDE_CONFIG_DIR"),"api_key":os.environ.get("ANTHROPIC_API_KEY"),"auth":os.environ.get("ANTHROPIC_AUTH_TOKEN"),"base":os.environ.get("ANTHROPIC_BASE_URL"),"bedrock":os.environ.get("CLAUDE_CODE_USE_BEDROCK")}))\n')
+        self.cli.write_text('#!' + sys.executable + '\nimport os,json,sys\nprint(json.dumps({"args":sys.argv[1:],"profile":os.environ.get("CLAUDE_CONFIG_DIR"),"api_key":os.environ.get("ANTHROPIC_API_KEY"),"auth":os.environ.get("ANTHROPIC_AUTH_TOKEN"),"base":os.environ.get("ANTHROPIC_BASE_URL"),"bedrock":os.environ.get("CLAUDE_CODE_USE_BEDROCK"),"budget":os.environ.get("CLAUDE_QWEN_THINKING_BUDGET")}))\n')
         self.cli.chmod(0o700)
         self.key = self.home / "fixture-token"
         self.key.write_text("disposable-modelscope-fixture\n")
@@ -122,6 +122,31 @@ class SetupTests(unittest.TestCase):
         r = self.run_cli("--thinking=bogus", "-p", "fixture")
         self.assertEqual(r.returncode, 1)
         self.assertIn("enabled, adaptive, or disabled", r.stderr)
+
+    def test_thinking_levels_set_the_budget(self):
+        self.setup()
+        self.env.pop("CLAUDE_QWEN_THINKING_BUDGET", None)
+        for args, override, budget in [(["--thinking", "low"], None, "4096"), (["--thinking", "high"], None, "8192"),
+                                       (["--thinking=high"], None, "8192"), (["--thinking"], None, None),
+                                       (["--thinking", "high"], "2048", "2048")]:
+            with self.subTest(args=args, override=override):
+                if override:
+                    self.env["CLAUDE_QWEN_THINKING_BUDGET"] = override
+                r = self.run_cli(*args, "-p", "fixture prompt")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                d = json.loads(r.stdout)
+                self.assertEqual(d["args"], ["-p", "fixture prompt"])
+                self.assertEqual(d["profile"], str(self.home / ".claude-qwen-thinking"))
+                self.assertEqual(d["budget"], budget)
+
+    def test_unsupported_levels_are_rejected_instead_of_becoming_a_prompt(self):
+        self.setup()
+        for level in ("minimal", "medium", "xhigh", "max"):
+            for args in (["--thinking", level], ["--thinking=" + level]):
+                with self.subTest(args=args):
+                    r = self.run_cli(*args)
+                    self.assertEqual(r.returncode, 1)
+                    self.assertIn("CLAUDE_QWEN_THINKING_BUDGET", r.stderr)
 
     def test_reconfiguration_preserves_unrelated_preferences_and_mcp(self):
         self.setup()

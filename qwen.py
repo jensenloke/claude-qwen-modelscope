@@ -14,6 +14,11 @@ import uuid
 ROOT = Path(__file__).resolve().parent
 UPSTREAM = "https://api-inference.modelscope.ai"
 DEFAULT_MODEL = "Qwen-Ambassador/Qwen4-Max"
+# ModelScope's Messages route enforces a thinking token budget but ignores effort
+# levels, so the launcher's named levels are budgets within the 16,384 output cap.
+THINKING_LEVELS = {"low": 4096, "high": 8192}
+THINKING_MODES = ("enabled", "adaptive", "disabled", *THINKING_LEVELS)
+UNSUPPORTED_LEVELS = ("minimal", "medium", "xhigh", "max")
 SECRET_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_CUSTOM_HEADERS")
 
 
@@ -197,25 +202,26 @@ def launch(args):
     # --thinking <enabled|adaptive|disabled> and 2.1.356 removed it, so a mode word
     # must never leak through as a positional prompt. Bare --thinking means enabled;
     # "disabled" selects the plain profile. The adapter sets the wire thinking param.
-    thinking = False
+    mode = "disabled"
     if args and args[0] == "--thinking":
         args = args[1:]
-        thinking = True
-        if args and args[0] in ("enabled", "adaptive", "disabled"):
-            thinking = args[0] != "disabled"
-            args = args[1:]
+        mode = "enabled"
+        if args and args[0] in (*THINKING_MODES, *UNSUPPORTED_LEVELS):
+            mode, args = args[0], args[1:]
     elif args and args[0].startswith("--thinking="):
-        mode = args[0].split("=", 1)[1]
-        if mode not in ("enabled", "adaptive", "disabled"):
-            raise ValueError("--thinking mode must be enabled, adaptive, or disabled")
-        thinking = mode != "disabled"
-        args = args[1:]
+        mode, args = args[0].split("=", 1)[1], args[1:]
+    if mode not in THINKING_MODES:
+        raise ValueError("--thinking mode must be low, high, enabled, adaptive, or disabled; "
+                         "for another depth set CLAUDE_QWEN_THINKING_BUDGET")
+    thinking = mode != "disabled"
     env = os.environ.copy()
     for name in (*SECRET_ENV, "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"):
         env.pop(name, None)
     env.update({"CLAUDE_CONFIG_DIR": str(profiles()[1 if thinking else 0]), "ANTHROPIC_BASE_URL": UPSTREAM,
                 "ANTHROPIC_API_KEY": key, "CLAUDE_QWEN_CLAUDE_BIN": config["claude"],
                 "CLAUDE_QWEN_THINKING_MODE": "enabled" if thinking else "disabled"})
+    if mode in THINKING_LEVELS:
+        env.setdefault("CLAUDE_QWEN_THINKING_BUDGET", str(THINKING_LEVELS[mode]))
     command = [sys.executable, str(ROOT / "adapter.py")]
     os.execvpe(command[0], command + args, env)
 

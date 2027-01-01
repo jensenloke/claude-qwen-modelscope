@@ -104,6 +104,8 @@ accepts the same forms so the mode word never leaks through as a prompt:
 
 ```sh
 claude-qwen --thinking            # thinking profile (bare form = enabled)
+claude-qwen --thinking low        # thinking profile, 4,096-token budget (the default)
+claude-qwen --thinking high       # thinking profile, 8,192-token budget
 claude-qwen --thinking enabled    # thinking profile
 claude-qwen --thinking adaptive   # thinking profile (fixed budget; see below)
 claude-qwen --thinking disabled   # plain profile
@@ -155,11 +157,21 @@ Restart after changing settings.
 
 Plain mode explicitly disables thinking. Both modes cap output at 16,384 tokens;
 the earlier 8,192 plain cap truncated large single tool inputs mid-call.
-Thinking mode has a 4,096-token thinking budget within that cap:
+Thinking mode has a 4,096-token thinking budget within that cap. Pick a named
+level, or set an exact budget, which overrides the level:
 
 ```sh
-CLAUDE_QWEN_THINKING_BUDGET=8192 claude-qwen --thinking
+claude-qwen --thinking high                               # 8,192 tokens
+CLAUDE_QWEN_THINKING_BUDGET=6000 claude-qwen --thinking   # exact budget
 ```
+
+The levels are token budgets, not Qwen's own effort levels. In 1 January 2027
+tests, ModelScope's Messages route enforced `budget_tokens` but ignored
+`output_config.effort`, even accepting a made-up value. There is no `xhigh`:
+thinking and the answer share the 16,384-token cap. One test with a 15,360 budget
+spent all of it on thinking, leaving about 1,000 tokens for the answer, so avoid
+budgets near the maximum. At 1,024, one of three test answers was wrong. See
+[VALIDATION.md](VALIDATION.md).
 
 Accepted budgets: 1,024–15,360. Claude's displayed effort preference is not the
 switch for this fixed-budget mode. The adapter is authoritative for the wire

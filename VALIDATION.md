@@ -1,5 +1,29 @@
 # Verification
 
+## Thinking depth on ModelScope — 1 January 2027
+
+Direct streaming requests to `Qwen-Ambassador/Qwen4-Max`, `max_tokens` 16,384,
+on one counting puzzle with a known answer. Output tokens include thinking.
+
+| Route and setting | Runs | Mean output tokens | Range | Wrong answers |
+| --- | --- | --- | --- | --- |
+| Messages, `budget_tokens` 1,024 | 3 | 1,028 | 1,027–1,029 | 1 |
+| Messages, `budget_tokens` 4,096 | 4 | 2,567 | 1,332–3,172 | 0 |
+| Messages, `budget_tokens` 8,192 | 3 | 3,944 | 3,703–4,182 | 0 |
+| Messages, `budget_tokens` 15,360 | 3 | 7,588 | 2,519–15,363 | 0 |
+
+- Messages ignored `output_config.effort`: a made-up value returned 200, and on a
+  short coding prompt `low` and `xhigh` (three runs each) used similar output to
+  no setting. A top-level `reasoning_effort` was also accepted with a made-up value.
+- The Chat Completions route does validate `reasoning_effort`: a made-up value
+  returned 400 with the accepted list, and `xhigh` used clearly more thinking than
+  `low`. It rejects `reasoning_effort` together with `thinking_budget`. This
+  launcher uses the Messages route, so its levels are budgets.
+- 59 disposable-fixture tests pass, and a live `--thinking high` launch returned the
+  exact marker.
+- Limits: small samples, one puzzle, one day. The budget figures show that the cap
+  is enforced, not how answer quality changes with depth.
+
 ## Stream resilience and thinking-flag rollout — 23 December 2026
 
 - Claude Code 2.1.356 (matches the current npm latest), macOS, ModelScope
