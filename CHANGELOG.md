@@ -1,5 +1,17 @@
 # Release notes
 
+## 2027-01-01 — `/effort` works, and thinking is on by default
+
+- `/effort` now changes thinking depth inside a session, from the next message and
+  without a restart. The adapter turns the level Claude Code sends with each request
+  into a budget: `low` 4,096, `medium` 6,144, `high` 8,192, `xhigh` and `max` 12,288.
+- **Changed default:** `claude-qwen` alone now opens the thinking profile. Use
+  `claude-qwen --thinking disabled` for the previous plain mode and its chats.
+- `--thinking low|medium|high|xhigh|max` sets the starting level by passing
+  `--effort` to Claude Code. This replaces the fixed budgets in the entry below.
+- `CLAUDE_QWEN_THINKING_BUDGET` still fixes one budget for the session and
+  overrides `/effort`.
+
 ## 2027-01-01 — Named thinking levels
 
 - `claude-qwen --thinking low` uses a 4,096-token thinking budget and

@@ -28,6 +28,11 @@ MAX_BODY = 64 * 1024 * 1024
 # past the gateway's input cap, which kills the session; a downscaled JPEG
 # (~90 KB binary) passes. Oversized images become explicit placeholders.
 MAX_IMAGE_CHARS = 120_000
+# ModelScope enforces a thinking token budget but ignores output_config.effort, so
+# the level Claude Code sends with each request (/effort) becomes a budget here.
+# Thinking and the answer share the 16,384 output cap: xhigh and max stop at
+# 12,288 to leave 4,096 tokens for the answer.
+EFFORT_BUDGETS = {"low": 4096, "medium": 6144, "high": 8192, "xhigh": 12288, "max": 12288}
 SAFE_HEADERS = {"retry-after", "request-id", "x-request-id", "x-should-retry"}
 
 
@@ -36,7 +41,8 @@ class Config:
     upstream_key: str = field(repr=False)
     client_token: str = field(repr=False)
     upstream_url: str = UPSTREAM
-    budget: int = 4096
+    budget: int = 4096  # used when a request carries no known effort level
+    follow_effort: bool = True
     thinking_enabled: bool = True
     idle_timeout: float = 180
     total_timeout: float = 900
@@ -398,14 +404,23 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self.error(502, "api_error", "ModelScope connection failed")
 
+    def thinking_budget(self, payload):
+        config = self.server.config
+        output = payload.get("output_config")
+        level = output.get("effort") if isinstance(output, dict) else None
+        if config.follow_effort and isinstance(level, str):
+            return EFFORT_BUDGETS.get(level, config.budget)
+        return config.budget
+
     def build_request(self, payload, route, thinking):
         config = self.server.config
         body = payload
         if payload is not None and route == "/v1/messages":
-            body = {**payload, "thinking": ({"type": "enabled", "budget_tokens": config.budget}
+            budget = self.thinking_budget(payload)
+            body = {**payload, "thinking": ({"type": "enabled", "budget_tokens": budget}
                                             if thinking else {"type": "disabled"})}
             if thinking:
-                body["max_tokens"] = max(payload["max_tokens"], config.budget + 1024)
+                body["max_tokens"] = max(payload["max_tokens"], budget + 1024)
         headers = {"x-api-key": config.upstream_key, "Content-Type": "application/json",
                    "anthropic-version": self.headers.get("anthropic-version", "2023-06-01"),
                    "Accept-Encoding": "identity"}
@@ -671,8 +686,9 @@ def main(args):
         if any(option in ("--bg", "--background", "--cloud", "--desktop") or option.startswith(("--bg=", "--background=", "--cloud=", "--desktop=")) for option in options):
             raise ValueError("The compatibility adapter requires a foreground CLI session; background, cloud, and desktop modes cannot use its temporary route")
         thinking = os.environ.get("CLAUDE_QWEN_THINKING_MODE", "enabled") == "enabled"
+        fixed = os.environ.get("CLAUDE_QWEN_THINKING_BUDGET") if thinking else None
         try:
-            budget = int(os.environ.get("CLAUDE_QWEN_THINKING_BUDGET", "4096")) if thinking else 4096
+            budget = 4096 if fixed is None else int(fixed)
         except ValueError:
             raise ValueError("CLAUDE_QWEN_THINKING_BUDGET must be an integer") from None
         if not 1024 <= budget <= 15360:
@@ -683,7 +699,8 @@ def main(args):
         home = Path.home()
         profile = session_profile(home, thinking)
         buffer_stream = os.environ.get("CLAUDE_QWEN_BUFFER_STREAM", "0") == "1"
-        return run_session(args, Config(key, secrets.token_urlsafe(32), budget=budget, thinking_enabled=thinking,
+        return run_session(args, Config(key, secrets.token_urlsafe(32), budget=budget, follow_effort=fixed is None,
+                                        thinking_enabled=thinking,
                                         buffer_stream=buffer_stream),
                            profile, Path(os.environ["CLAUDE_QWEN_CLAUDE_BIN"]))
     except (ValueError, OSError) as error:

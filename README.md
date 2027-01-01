@@ -24,8 +24,8 @@ or **[PNG](assets/repository-qr.png)**. Both point to this public repository.
 
 | Feature | How |
 | --- | --- |
-| Plain Qwen 4 session | `claude-qwen` |
-| Fixed-budget thinking | `claude-qwen --thinking` (also `--thinking enabled\|adaptive\|disabled`) |
+| Qwen 4 session with thinking | `claude-qwen`; change depth any time with `/effort` |
+| Plain session, no thinking | `claude-qwen --thinking disabled` |
 | Brave web/news search | Optional `add-brave` command; bring your own Brave key |
 | Browser automation and debugging | Optional `add-devtools`; separate Chrome profile |
 | Claude in Chrome extension | [Separate Anthropic-account instructions](docs/browser.md); unavailable in ModelScope API-key sessions |
@@ -89,31 +89,32 @@ claude-qwen doctor          # Local files/executable only; does not print keys
 claude-qwen doctor --live   # One small plain-mode request; uses your ModelScope quota
 claude-qwen doctor --live --thinking  # Separately check thinking mode
 claude-qwen
-claude-qwen --thinking
 ```
 
-Put `--thinking` first. Remaining arguments go to Claude Code:
+Thinking is on by default. Change its depth inside the session with `/effort low`,
+`medium`, `high`, `xhigh` or `max`; the next message uses it, with no restart.
+Claude Code remembers the level for new sessions.
+
+Arguments go to Claude Code:
 
 ```sh
-claude-qwen --thinking -p 'Explain the README in this directory.'
+claude-qwen -p 'Explain the README in this directory.'
 ```
 
-The launcher owns `--thinking` entirely. Claude Code 2.1.347 changed its own
+The optional `--thinking` flag must come first, and the launcher owns it entirely.
+Claude Code 2.1.347 changed its own
 `--thinking` flag to require a mode word, and 2.1.356 removed it; the launcher
 accepts the same forms so the mode word never leaks through as a prompt:
 
 ```sh
-claude-qwen --thinking            # thinking profile (bare form = enabled)
-claude-qwen --thinking low        # thinking profile, 4,096-token budget (the default)
-claude-qwen --thinking high       # thinking profile, 8,192-token budget
-claude-qwen --thinking enabled    # thinking profile
-claude-qwen --thinking adaptive   # thinking profile (fixed budget; see below)
-claude-qwen --thinking disabled   # plain profile
+claude-qwen --thinking low        # start this session at a level: low, medium, high, xhigh, max
+claude-qwen --thinking disabled   # plain profile, no thinking
+claude-qwen --thinking            # same as claude-qwen (also: enabled, adaptive)
 ```
 
-`adaptive` is accepted for muscle-memory compatibility but still selects the
-fixed-budget thinking profile; the adapter, not Claude Code's effort setting,
-controls the wire thinking parameter.
+Before 1 January 2027, `claude-qwen` alone opened the plain profile. The two
+profiles keep separate histories, so reopen those chats with
+`claude-qwen --thinking disabled --continue`.
 
 Your usual `claude` command stays separate. Histories and MCP logins belong to
 their selected profile. Use ordinary Claude permissions; setup does not enable
@@ -157,26 +158,32 @@ Restart after changing settings.
 
 Plain mode explicitly disables thinking. Both modes cap output at 16,384 tokens;
 the earlier 8,192 plain cap truncated large single tool inputs mid-call.
-Thinking mode has a 4,096-token thinking budget within that cap. Pick a named
-level, or set an exact budget, which overrides the level:
+In thinking mode the adapter turns Claude Code's effort level, sent with every
+request, into a thinking budget within that cap:
+
+| `/effort` | Thinking budget |
+| --- | --- |
+| `low` | 4,096 |
+| `medium` | 6,144 |
+| `high` | 8,192 |
+| `xhigh`, `max` | 12,288 |
+
+These are token budgets, not Qwen's own effort levels. In 1 January 2027 tests,
+ModelScope's Messages route enforced `budget_tokens` but ignored
+`output_config.effort`, even accepting a made-up value. `xhigh` and `max` stop at
+12,288 because thinking and the answer share the 16,384-token cap: one test with a
+15,360 budget spent all of it on thinking, leaving about 1,000 tokens for the
+answer. Requests without a level use 4,096. See [VALIDATION.md](VALIDATION.md).
+
+To fix one budget for a whole session, which makes `/effort` have no effect:
 
 ```sh
-claude-qwen --thinking high                               # 8,192 tokens
-CLAUDE_QWEN_THINKING_BUDGET=6000 claude-qwen --thinking   # exact budget
+CLAUDE_QWEN_THINKING_BUDGET=6000 claude-qwen
 ```
 
-The levels are token budgets, not Qwen's own effort levels. In 1 January 2027
-tests, ModelScope's Messages route enforced `budget_tokens` but ignored
-`output_config.effort`, even accepting a made-up value. There is no `xhigh`:
-thinking and the answer share the 16,384-token cap. One test with a 15,360 budget
-spent all of it on thinking, leaving about 1,000 tokens for the answer, so avoid
-budgets near the maximum. At 1,024, one of three test answers was wrong. See
-[VALIDATION.md](VALIDATION.md).
-
-Accepted budgets: 1,024–15,360. Claude's displayed effort preference is not the
-switch for this fixed-budget mode. The adapter is authoritative for the wire
-`thinking` parameter: the profile's `CLAUDE_CODE_EXTRA_BODY` thinking entry and
-any per-model effort preference do not change the budget it sends.
+Accepted budgets: 1,024–15,360. The adapter is authoritative for the wire
+`thinking` parameter: the profile's `CLAUDE_CODE_EXTRA_BODY` thinking entry does
+not change the budget it sends.
 
 Setup also sets `API_TIMEOUT_MS=900000` in both profiles so the client outlives
 the adapter's 900-second request deadline. Without it, Claude Code can abort a
@@ -195,7 +202,7 @@ on a long thinking ramp (seen as "Request timed out … set API_TIMEOUT_MS").
   the client. For long tool-heavy turns you can opt into full buffering:
 
   ```sh
-  CLAUDE_QWEN_BUFFER_STREAM=1 claude-qwen --thinking
+  CLAUDE_QWEN_BUFFER_STREAM=1 claude-qwen
   ```
 
   The adapter then holds the entire response until it completes and retries a
@@ -292,7 +299,7 @@ After updating this checkout, exit and restart the affected session. For an
 existing thinking session, you can try:
 
 ```sh
-claude-qwen --thinking --resume YOUR_SESSION_ID
+claude-qwen --resume YOUR_SESSION_ID
 ```
 
 Plain mode receives the same translation with thinking explicitly disabled.
@@ -309,11 +316,11 @@ repo's launcher must also update that deployed copy. See the
   `/compact` still resend the incompatible history through an old adapter.
 - **Unknown model/context warning:** use the exact ID and the documented custom
   context override; do not rename Qwen to a Claude model to hide the warning.
-- **Blank thinking answer:** start with `claude-qwen --thinking` so the adapter
-  selects the fixed-budget mode. Recheck the provider stream if upstream behavior changes.
+- **Blank thinking answer:** start with `claude-qwen` so the adapter sets the
+  thinking budget. Recheck the provider stream if upstream behavior changes.
 - **Compaction says “summarization produced empty response”:** update this checkout
-  and restart using `claude-qwen --thinking --resume SESSION_ID` (omit `--thinking`
-  for a plain-mode session). Run `/compact` again. The adapter keeps summary
+  and restart using `claude-qwen --resume SESSION_ID` (add `--thinking disabled`
+  before `--resume` for a plain-mode session). Run `/compact` again. The adapter keeps summary
   instructions separate from preceding tool results, respects the compactor's
   empty tool catalog, and retries a thinking-only summary once with thinking
   disabled. Existing history is preserved; `/clear` discards active

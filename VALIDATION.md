@@ -1,5 +1,20 @@
 # Verification
 
+## Changing effort mid-session — 1 January 2027
+
+Claude Code 2.1.358 on macOS with live `Qwen-Ambassador/Qwen4-Max`, using an
+isolated profile and a log of each outgoing request.
+
+- One interactive chat went `high` → `/effort low` → `/effort xhigh`. Budgets sent
+  were 8,192, 4,096 and 12,288, each from the next message. A word given at `high`
+  was recalled at `low`, and a Bash tool call completed at `xhigh`.
+- A chat started with `--thinking low` changed to `medium` with `/effort`.
+- `CLAUDE_QWEN_THINKING_BUDGET=6000` stayed at 6,000 with effort `high`, and
+  `--thinking disabled` sent thinking disabled.
+- Budget 12,288 on the counting puzzle below: three runs, mean 6,375 output tokens
+  (3,897–8,845), no wrong answers. None reached the cap.
+- 61 disposable-fixture tests pass.
+
 ## Thinking depth on ModelScope — 1 January 2027
 
 Direct streaming requests to `Qwen-Ambassador/Qwen4-Max`, `max_tokens` 16,384,
